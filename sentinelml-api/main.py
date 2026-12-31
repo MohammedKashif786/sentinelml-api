@@ -8,7 +8,21 @@ from pydantic import BaseModel, Field, field_validator
 from models import SentinelMLEngine, level_name
 
 ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), "artifacts")
+
 engine = SentinelMLEngine(ART)
+import time
+from collections import deque
+
+START_TIME = time.time()
+METRICS = {
+    "total_predictions": 0,
+    "last_host": None,
+    "last_risk": None,
+    "last_source": None,
+    "last_prediction_at": None,
+    "recent_latencies_ms": deque(maxlen=50),
+}
+
 app = FastAPI(title="SentinelML API", version="1.0", docs_url=None)
 app.add_middleware(
     CORSMiddleware,
@@ -199,12 +213,35 @@ def health():
         "weights": engine.s["fusion"]["weights"],
     }
 
+@app.get("/metrics")
+def metrics():
+    lats = list(METRICS["recent_latencies_ms"])
+    avg_ms = round(sum(lats) / len(lats), 1) if lats else None
+    return {
+        "uptime_sec": round(time.time() - START_TIME, 1),
+        "total_predictions": METRICS["total_predictions"],
+        "avg_inference_ms": avg_ms,
+        "last_host": METRICS["last_host"],
+        "last_risk": METRICS["last_risk"],
+        "last_source": METRICS["last_source"],
+        "last_prediction_at": METRICS["last_prediction_at"],
+    }
+
 @app.post("/predict")
 def predict(p: PredictIn):
     if p.host not in engine.hosts: raise HTTPException(422, f"unknown host {p.host}; use one of {engine.hosts}")
     bad = [h for h in p.window if h not in engine.hosts]
     if bad: raise HTTPException(422, f"unknown hosts in window: {bad}")
-    return engine.score_host(p.host, p.sequence, p.window, [e.model_dump() for e in p.edges], p.previous_risk)
+    t0 = time.perf_counter()
+    res = engine.score_host(p.host, p.sequence, p.window, [e.model_dump() for e in p.edges], p.previous_risk)
+    ms = (time.perf_counter() - t0) * 1000
+    METRICS["total_predictions"] += 1
+    METRICS["last_host"] = p.host
+    METRICS["last_risk"] = res.get("risk") if isinstance(res, dict) else None
+    METRICS["last_source"] = res.get("inference_source") if isinstance(res, dict) else None
+    METRICS["last_prediction_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    METRICS["recent_latencies_ms"].append(ms)
+    return res
 
 @app.get("/replay")
 def replay(host: Optional[str] = None, t_min: int = Query(0), t_max: int = Query(10**9)):
